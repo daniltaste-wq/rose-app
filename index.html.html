@@ -1,0 +1,846 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Объёмный букет из роз и лилий</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      background: #050307;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #050307;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      cursor: grab;
+    }
+    canvas:active { cursor: grabbing; }
+    .hint {
+      position: fixed;
+      left: 16px;
+      bottom: 14px;
+      color: rgba(255, 228, 240, .62);
+      font-size: 12px;
+      letter-spacing: .03em;
+      pointer-events: none;
+      user-select: none;
+      text-shadow: 0 1px 8px #000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="scene" aria-label="Вращающийся букет из роз и лилий"></canvas>
+  <div class="hint">Перетаскивайте мышью, чтобы вращать · Колесо — масштаб</div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("scene");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      const TAU = Math.PI * 2;
+      const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+      const lerp = (a, b, t) => a + (b - a) * t;
+
+      let width = 1;
+      let height = 1;
+      let pixelRatio = 1;
+      let lastFrame = 0;
+      let elapsed = 0;
+
+      // Камера и автовращение.
+      let cameraYaw = 0;
+      let cameraPitch = -0.07;
+      let zoom = 1;
+      let dragging = false;
+      let pointerX = 0;
+      let pointerY = 0;
+      let autoRotation = 0;
+
+      const cameraDistance = 9.2;
+      const cameraTargetY = 0.15;
+
+      // Свет в локальной системе букета (вращается вместе с ним,
+      // чтобы освещение было стабильным при любом повороте).
+      const LIGHT_DIR = (() => {
+        const v = { x: -0.45, y: 0.75, z: 0.55 };
+        const len = Math.hypot(v.x, v.y, v.z);
+        return { x: v.x / len, y: v.y / len, z: v.z / len };
+      })();
+
+      // Звёзды на фоне.
+      const stars = Array.from({ length: 105 }, (_, i) => ({
+        x: ((i * 127.1 + 19.7) % 997) / 997,
+        y: ((i * 311.7 + 71.3) % 991) / 991,
+        r: 0.55 + ((i * 17) % 13) / 10,
+        phase: i * 1.71,
+        alpha: 0.15 + ((i * 23) % 47) / 100
+      }));
+
+      function resize() {
+        width = Math.max(1, window.innerWidth);
+        height = Math.max(1, window.innerHeight);
+        pixelRatio = Math.min(window.devicePixelRatio || 1, 1.35);
+        canvas.width = Math.round(width * pixelRatio);
+        canvas.height = Math.round(height * pixelRatio);
+        canvas.style.width = width + "px";
+        canvas.style.height = height + "px";
+        ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+      }
+      window.addEventListener("resize", resize, { passive: true });
+      resize();
+
+      // ============================================================
+      //  КЕШ ПРОЕКЦИИ (обновляется раз в кадр)
+      // ============================================================
+      let cG = 1, sG = 0, cY = 1, sY = 0, cP = 1, sP = 0;
+      let camDistOverZoom = cameraDistance;
+      let focal = 700;
+      let halfW = 0, halfH = 0;
+
+      function updateFrameCache() {
+        cG = Math.cos(autoRotation);
+        sG = Math.sin(autoRotation);
+        cY = Math.cos(cameraYaw);
+        sY = Math.sin(cameraYaw);
+        cP = Math.cos(cameraPitch);
+        sP = Math.sin(cameraPitch);
+        camDistOverZoom = cameraDistance / zoom;
+        focal = Math.min(width, height) * 1.05;
+        halfW = width * 0.5;
+        halfH = height * 0.53;
+      }
+
+      function project(x, y, z) {
+        const gx = x * cG + z * sG;
+        const gz = -x * sG + z * cG;
+        const x1 = gx * cY + gz * sY;
+        const z1 = -gx * sY + gz * cY;
+        const py = y - cameraTargetY;
+        const y2 = py * cP - z1 * sP;
+        const z2 = py * sP + z1 * cP;
+        const depth = Math.max(2, camDistOverZoom - z2);
+        return {
+          x: halfW + x1 * focal / depth,
+          y: halfH - y2 * focal / depth,
+          z: z2
+        };
+      }
+
+      // ============================================================
+      //  ЦВЕТА
+      // ============================================================
+      function lightFactor(nx, ny, nz) {
+        const d = nx * LIGHT_DIR.x + ny * LIGHT_DIR.y + nz * LIGHT_DIR.z;
+        return clamp(0.5 + d * 0.5, 0, 1);
+      }
+
+      function mixColor(a, b, t) {
+        const aa = a.match(/\w\w/g).map(v => parseInt(v, 16));
+        const bb = b.match(/\w\w/g).map(v => parseInt(v, 16));
+        return "#" + aa.map((n, i) =>
+          Math.round(lerp(n, bb[i], clamp(t, 0, 1))).toString(16).padStart(2, "0")
+        ).join("");
+      }
+
+      function paletteColor(palette, t) {
+        const q = clamp(t, 0, 1) * (palette.length - 1);
+        const idx = Math.min(palette.length - 2, Math.floor(q));
+        return mixColor(palette[idx], palette[idx + 1], q - idx);
+      }
+
+      function litColor(hex, lf) {
+        const cool = "#3a2a44";
+        const warm = "#fff4ea";
+        const dark = mixColor(hex, cool, (1 - lf) * 0.26);
+        return mixColor(dark, warm, lf * 0.14);
+      }
+
+      // ============================================================
+      //  ХРАНИЛИЩЕ ПРИМИТИВОВ (заполняется один раз)
+      // ============================================================
+      const primitives = [];
+
+      function addPoly(pts, fill, stroke, strokeWidth) {
+        primitives.push({ type: "poly", pts, fill, stroke, strokeWidth: strokeWidth || 0.5 });
+      }
+
+      function addGradPoly(pts, axisA, axisB, colors, stroke, strokeWidth) {
+        primitives.push({ type: "gradPoly", pts, axisA, axisB, colors, stroke, strokeWidth: strokeWidth || 0.5 });
+      }
+
+      function addLineP(pts, color, width, glow) {
+        primitives.push({ type: "line", pts, color, width, glow: glow || 0 });
+      }
+
+      function addGlowP(pos, radius, stops) {
+        primitives.push({ type: "glow", pos, radius, stops });
+      }
+
+      // ============================================================
+      //  ГЕОМЕТРИЯ ЛЕПЕСТКА
+      // ============================================================
+      function transformFlowerPoint(flower, u, v, w) {
+        const ct = Math.cos(flower.tilt || 0);
+        const st = Math.sin(flower.tilt || 0);
+        const tx = u * ct - v * st;
+        const ty = u * st + v * ct;
+        const face = flower.face || 0;
+        const cf = Math.cos(face);
+        const sf = Math.sin(face);
+        return {
+          x: flower.x + tx * cf + w * sf,
+          y: flower.y + ty,
+          z: flower.z - tx * sf + w * cf
+        };
+      }
+
+      function petalPoint(flower, angle, t, s, options) {
+        const radial = options.base + options.length * t;
+        const widthAt = options.width * Math.pow(Math.sin(Math.PI * t), 0.76);
+        const u = Math.cos(angle) * radial - Math.sin(angle) * widthAt * s;
+        const v = Math.sin(angle) * radial + Math.cos(angle) * widthAt * s;
+        const w = options.depth
+          + Math.sin(Math.PI * t) * (options.cup || 0.12)
+          + (1 - s * s) * (options.ridge || 0.045)
+          + t * (options.tipLift || 0.04);
+        return transformFlowerPoint(flower, u, v, w);
+      }
+
+      // Нормаль лепестка в локальной системе букета.
+      function petalNormalBouquet(flower, angle, t) {
+        let nx = Math.cos(angle);
+        let ny = Math.sin(angle);
+        let nz = 0.35 + 0.45 * Math.sin(Math.PI * t);
+
+        const ct = Math.cos(flower.tilt || 0);
+        const st = Math.sin(flower.tilt || 0);
+        const tnx = nx * ct - ny * st;
+        const tny = nx * st + ny * ct;
+        const tnz = nz;
+
+        const cf = Math.cos(flower.face || 0);
+        const sf = Math.sin(flower.face || 0);
+        const fnx = tnx * cf + tnz * sf;
+        const fny = tny;
+        const fnz = -tnx * sf + tnz * cf;
+
+        const len = Math.hypot(fnx, fny, fnz) || 1;
+        return { x: fnx / len, y: fny / len, z: fnz / len };
+      }
+
+      // ============================================================
+      //  ЛЕПЕСТОК — один гладкий градиентный полигон
+      // ============================================================
+      function addPetal(flower, angle, options) {
+        const N = 8;
+        const pts = [];
+
+        // Левая сторона (t: 0 → 1, s = -1)
+        for (let i = 0; i <= N; i++) {
+          const t = i / N;
+          const p = petalPoint(flower, angle, t, -1, options);
+          pts.push(p.x, p.y, p.z);
+        }
+        // Правая сторона (t: 1 → 0, s = +1), без дублирования кончика
+        for (let i = N - 1; i >= 1; i--) {
+          const t = i / N;
+          const p = petalPoint(flower, angle, t, 1, options);
+          pts.push(p.x, p.y, p.z);
+        }
+
+        // Цвета: база → середина → кончик, с учётом освещения.
+        const baseCol = paletteColor(options.palette, 0);
+        const midCol = paletteColor(options.palette, 0.5);
+        const tipCol = paletteColor(options.palette, 1);
+
+        const nB = petalNormalBouquet(flower, angle, 0.12);
+        const nM = petalNormalBouquet(flower, angle, 0.5);
+        const nT = petalNormalBouquet(flower, angle, 0.88);
+
+        const litBase = litColor(baseCol, lightFactor(nB.x, nB.y, nB.z));
+        const litMid = litColor(midCol, lightFactor(nM.x, nM.y, nM.z));
+        const litTip = litColor(tipCol, lightFactor(nT.x, nT.y, nT.z));
+
+        // Ось градиента (от базы к кончику).
+        const baseC = petalPoint(flower, angle, 0.05, 0, options);
+        const tipC = petalPoint(flower, angle, 0.95, 0, options);
+
+        addGradPoly(
+          pts,
+          [baseC.x, baseC.y, baseC.z],
+          [tipC.x, tipC.y, tipC.z],
+          [litBase, litMid, litTip],
+          options.edge || "rgba(40,10,25,.55)",
+          options.edgeWidth || 0.5
+        );
+
+        // Центральная жилка.
+        if (options.vein) {
+          const veinPts = [];
+          for (let i = 1; i <= 4; i++) {
+            const t = i / 5;
+            const p = petalPoint(flower, angle, t, 0, options);
+            veinPts.push(p.x, p.y, p.z);
+          }
+          addLineP(veinPts, options.vein, 0.7, 0);
+        }
+      }
+
+      // ============================================================
+      //  РОЗА
+      // ============================================================
+      function makeRose(flower, palette, size, seed = 0) {
+        const rings = [
+          { count: 8, base: 0.04, length: 0.62 * size, width: 0.30 * size, depth: 0.015, cup: 0.14, lift: 0.015, phase: 0.15, vein: true },
+          { count: 7, base: 0.03, length: 0.46 * size, width: 0.24 * size, depth: 0.08,  cup: 0.12, lift: 0.04,  phase: 0.49, vein: false },
+          { count: 6, base: 0.02, length: 0.32 * size, width: 0.18 * size, depth: 0.15,  cup: 0.10, lift: 0.06,  phase: 0.13, vein: false }
+        ];
+
+        rings.forEach((ring, ringIndex) => {
+          for (let i = 0; i < ring.count; i++) {
+            const angle = TAU * i / ring.count + ring.phase + seed + ringIndex * 0.21;
+            addPetal(flower, angle, {
+              base: ring.base,
+              length: ring.length,
+              width: ring.width,
+              depth: ring.depth,
+              cup: ring.cup,
+              ridge: 0.05 * size,
+              tipLift: ring.lift,
+              palette,
+              edge: "rgba(40,10,25,.55)",
+              edgeWidth: 0.45,
+              vein: ring.vein ? "rgba(255,235,245,.35)" : null
+            });
+          }
+        });
+
+        // Светящаяся сердцевина.
+        const center = transformFlowerPoint(flower, 0, 0, 0.30 * size);
+        addGlowP([center.x, center.y, center.z], 10 * size, [
+          [0, palette[2] || "#fff0db"],
+          [0.4, palette[1]],
+          [1, "rgba(255,90,140,0)"]
+        ]);
+      }
+
+      // ============================================================
+      //  ЛИЛИЯ
+      // ============================================================
+      function makeLily(flower, size, seed = 0) {
+        const palette = ["#c00f55", "#ff5da0", "#ffd8e5", "#fffaf5"];
+        const opts = {
+          base: 0.025 * size,
+          length: 0.80 * size,
+          width: 0.26 * size,
+          depth: 0.02,
+          cup: 0.11 * size,
+          ridge: 0.06 * size,
+          tipLift: 0.09 * size,
+          palette,
+          edge: "rgba(55,15,40,.55)",
+          edgeWidth: 0.55,
+          vein: "rgba(180,40,95,.45)"
+        };
+
+        for (let i = 0; i < 6; i++) {
+          const angle = TAU * i / 6 + seed;
+          addPetal(flower, angle, opts);
+
+          // Крапинки у основания лепестков.
+          for (let j = 0; j < 3; j++) {
+            const t = 0.19 + j * 0.095;
+            const s = (j - 1) * 0.24;
+            const p = petalPoint(flower, angle, t, s, opts);
+            addPoly(
+              [
+                p.x - 0.012, p.y + 0.014, p.z,
+                p.x + 0.012, p.y + 0.014, p.z,
+                p.x + 0.012, p.y - 0.014, p.z,
+                p.x - 0.012, p.y - 0.014, p.z
+              ],
+              "rgba(150,15,65,.75)",
+              null,
+              0
+            );
+          }
+        }
+
+        // Тёплое свечение чашечки.
+        const cw = transformFlowerPoint(flower, 0, 0, 0.19 * size);
+        addGlowP([cw.x, cw.y, cw.z], 8 * size, [
+          [0, "#fff4ca"],
+          [0.35, "#ffb45b"],
+          [1, "rgba(245,99,43,0)"]
+        ]);
+
+        // Тычинки.
+        for (let i = 0; i < 6; i++) {
+          const a = TAU * i / 6 + 0.21;
+          const start = transformFlowerPoint(flower, 0, 0, 0.23 * size);
+          const end = transformFlowerPoint(
+            flower,
+            Math.cos(a) * 0.28 * size,
+            Math.sin(a) * 0.28 * size,
+            0.32 * size
+          );
+          addLineP(
+            [start.x, start.y, start.z, end.x, end.y, end.z],
+            "#ffb64f", Math.max(1.2, 2.1 * size), 4
+          );
+
+          // Пыльник.
+          const r = 0.06 * size;
+          const perpX = Math.cos(a + Math.PI / 2) * r * 1.4;
+          const perpY = Math.sin(a + Math.PI / 2) * r * 1.4;
+          addPoly(
+            [
+              end.x - perpX, end.y - perpY, end.z,
+              end.x + perpX * 0.5 - perpY * 0.5, end.y + perpX * 0.5 + perpY * 0.5, end.z,
+              end.x + perpX, end.y + perpY, end.z,
+              end.x - perpX * 0.5 + perpY * 0.5, end.y - perpX * 0.5 - perpY * 0.5, end.z
+            ],
+            "#ffad3d",
+            "rgba(255,140,40,.7)",
+            0.6
+          );
+        }
+      }
+
+      // ============================================================
+      //  ЛИСТ
+      // ============================================================
+      function makeLeaf(base, angle, length, leafWidth, colorSet, lift = 0.1) {
+        const flower = { x: base.x, y: base.y, z: base.z, tilt: 0, face: 0 };
+        addPetal(flower, angle, {
+          base: 0.015,
+          length,
+          width: leafWidth,
+          depth: 0.015,
+          cup: 0.04,
+          ridge: 0.018,
+          tipLift: lift,
+          palette: colorSet,
+          edge: "rgba(25,55,25,.65)",
+          edgeWidth: 0.55,
+          vein: "rgba(160,210,140,.55)"
+        });
+      }
+
+      // ============================================================
+      //  УПАКОВКА-КОНУС с вертикальным разбиением
+      // ============================================================
+      function addCone() {
+        const topY = 0.58;
+        const bottomY = -2.55;
+        const topR = 1.50;
+        const bottomR = 0.13;
+
+        const panels = 48;
+        const rings = 5;
+
+        // Внешние панели конуса: сетка rings × panels.
+        for (let r = 0; r < rings; r++) {
+          const t0 = r / rings;
+          const t1 = (r + 1) / rings;
+          const y0 = lerp(bottomY, topY, t0);
+          const y1 = lerp(bottomY, topY, t1);
+          const rad0 = lerp(bottomR, topR, t0);
+          const rad1 = lerp(bottomR, topR, t1);
+
+          for (let i = 0; i < panels; i++) {
+            const a0 = TAU * i / panels;
+            const a1 = TAU * (i + 1) / panels;
+            const mid = (a0 + a1) / 2;
+
+            // Мягкое затенение по нормали панели.
+            const nx = Math.cos(mid);
+            const nz = Math.sin(mid);
+            const lf = lightFactor(nx, 0.35, nz);
+            const shade = 0.35 + 0.65 * lf;
+            // Небольшое чередование тона — имитация складок бумаги.
+            const fold = (i % 2 === 0) ? 1.03 : 0.97;
+            const fill = mixColor("#5d1136", "#f78fb6",
+              clamp(0.22 + shade * 0.72 * fold, 0, 1));
+
+            addPoly(
+              [
+                rad0 * Math.cos(a0), y0, rad0 * Math.sin(a0),
+                rad0 * Math.cos(a1), y0, rad0 * Math.sin(a1),
+                rad1 * Math.cos(a1), y1, rad1 * Math.sin(a1),
+                rad1 * Math.cos(a0), y1, rad1 * Math.sin(a0)
+              ],
+              fill,
+              "rgba(255,180,210,.30)",
+              0.55
+            );
+          }
+        }
+
+        // Верхний обод.
+        const rimPanels = 36;
+        for (let i = 0; i < rimPanels; i++) {
+          const a0 = TAU * i / rimPanels;
+          const a1 = TAU * (i + 1) / rimPanels;
+          addPoly(
+            [
+              topR * Math.cos(a0), topY, topR * Math.sin(a0),
+              topR * Math.cos(a1), topY, topR * Math.sin(a1),
+              0.95 * Math.cos(a1), topY + 0.09, 0.95 * Math.sin(a1),
+              0.95 * Math.cos(a0), topY + 0.09, 0.95 * Math.sin(a0)
+            ],
+            i % 2 ? "#ec79a3" : "#ff9dbd",
+            "rgba(255,226,238,.55)",
+            0.6
+          );
+        }
+
+        // Перевязка (лента).
+        const bandY = -1.60;
+        const bandR = bottomR + (topR - bottomR) * ((bandY - bottomY) / (topY - bottomY));
+        const bandPanels = 46;
+        for (let i = 0; i < bandPanels; i++) {
+          const a0 = TAU * i / bandPanels;
+          const a1 = TAU * (i + 1) / bandPanels;
+          addPoly(
+            [
+              (bandR + 0.025) * Math.cos(a0), bandY + 0.07, (bandR + 0.025) * Math.sin(a0),
+              (bandR + 0.025) * Math.cos(a1), bandY + 0.07, (bandR + 0.025) * Math.sin(a1),
+              (bandR + 0.025) * Math.cos(a1), bandY - 0.07, (bandR + 0.025) * Math.sin(a1),
+              (bandR + 0.025) * Math.cos(a0), bandY - 0.07, (bandR + 0.025) * Math.sin(a0)
+            ],
+            i % 3 === 0 ? "#ffd0df" : "#f8a6c2",
+            "rgba(255,235,242,.55)",
+            0.45
+          );
+        }
+
+        // Тёмная «заглушка» на верхнем отверстии — прячет пустоту
+        // внутри букета, когда между цветами видны просветы.
+        const capN = 20;
+        const capR = topR * 0.90;
+        const capPts = [];
+        for (let i = 0; i < capN; i++) {
+          const a = TAU * i / capN;
+          capPts.push(capR * Math.cos(a), topY - 0.06, capR * Math.sin(a));
+        }
+        addPoly(capPts, "#1a0512", null, 0);
+
+        // Нижний диск — закрывает «кончик» конуса.
+        const botN = 12;
+        const botR = bottomR * 1.05;
+        const botPts = [];
+        for (let i = 0; i < botN; i++) {
+          const a = TAU * i / botN;
+          botPts.push(botR * Math.cos(a), bottomY, botR * Math.sin(a));
+        }
+        addPoly(botPts, "#2a0618", null, 0);
+      }
+
+      // ============================================================
+      //  СБОРКА БУКЕТА (один раз!)
+      // ============================================================
+      function buildBouquet() {
+        primitives.length = 0;
+
+        // --- Стебли ---
+        const stemColor = "#477b4a";
+        const stems = [
+          { x: -0.95, y: 0.73, z: -0.18, ex: -0.58, ey: -1.58, ez: -0.12 },
+          { x: -0.48, y: 1.18, z:  0.12, ex: -0.30, ey: -1.76, ez:  0.10 },
+          { x:  0.05, y: 1.36, z:  0.02, ex:  0.02, ey: -1.91, ez:  0.02 },
+          { x:  0.75, y: 0.82, z: -0.12, ex:  0.50, ey: -1.63, ez: -0.05 },
+          { x:  0.98, y: 1.45, z: -0.20, ex:  0.40, ey: -1.74, ez: -0.13 },
+          { x: -1.12, y: 1.40, z: -0.22, ex: -0.47, ey: -1.72, ez: -0.14 },
+          { x: -0.05, y: 1.05, z: -0.55, ex: -0.02, ey: -1.86, ez: -0.20 },
+          { x:  0.55, y: 0.95, z: -0.42, ex:  0.30, ey: -1.72, ez: -0.18 },
+          { x: -0.62, y: 0.95, z: -0.42, ex: -0.32, ey: -1.70, ez: -0.18 },
+          { x:  0.00, y: 1.70, z: -0.75, ex:  0.00, ey: -1.95, ez: -0.22 },
+          { x: -0.70, y: 1.35, z:  0.45, ex: -0.35, ey: -1.78, ez:  0.15 },
+          { x:  0.70, y: 1.35, z:  0.45, ex:  0.35, ey: -1.78, ez:  0.15 }
+        ];
+        for (const s of stems) {
+          addLineP(
+            [
+              s.x, s.y, s.z,
+              s.x * 0.68 + s.ex * 0.32, 0.10, s.z * 0.68 + s.ez * 0.32,
+              s.ex, s.ey, s.ez
+            ],
+            stemColor, 3.0, 0
+          );
+        }
+
+        // --- Листья ---
+        const greenPalette = ["#123a22", "#2c7440", "#7ab060"];
+        const leafData = [
+          [{ x: -0.45, y: -0.50, z:  0.12 }, 2.75, 0.69, 0.17],
+          [{ x:  0.43, y: -0.60, z:  0.15 }, 0.48, 0.72, 0.18],
+          [{ x: -0.55, y:  0.10, z: -0.16 }, 2.82, 0.63, 0.16],
+          [{ x:  0.55, y:  0.02, z: -0.12 }, 0.34, 0.66, 0.17],
+          [{ x: -0.16, y: -0.18, z:  0.30 }, 1.95, 0.56, 0.15],
+          [{ x:  0.16, y: -0.23, z:  0.32 }, 1.10, 0.55, 0.15],
+          [{ x: -0.88, y:  0.78, z: -0.20 }, 2.48, 0.47, 0.13],
+          [{ x:  0.90, y:  0.80, z: -0.16 }, 0.64, 0.48, 0.13],
+          [{ x: -0.35, y:  0.30, z: -0.55 }, 2.60, 0.55, 0.16],
+          [{ x:  0.35, y:  0.30, z: -0.55 }, 0.55, 0.58, 0.16],
+          [{ x:  0.00, y:  0.55, z: -0.60 }, 1.62, 0.45, 0.14],
+          [{ x: -0.80, y:  0.50, z: -0.40 }, 2.90, 0.48, 0.14],
+          [{ x:  0.80, y:  0.50, z: -0.40 }, 0.24, 0.48, 0.14]
+        ];
+        for (const [base, angle, length, leafWidth] of leafData) {
+          makeLeaf(base, angle, length, leafWidth, greenPalette, 0.04);
+        }
+
+        // --- Упаковка-конус ---
+        addCone();
+
+        // --- Бант (лента спереди) ---
+        addPoly(
+          [
+            -0.04, -1.53, 0.57,
+            -0.37, -1.32, 0.54,
+            -0.52, -1.40, 0.54,
+            -0.34, -1.66, 0.57,
+            -0.06, -1.64, 0.58
+          ],
+          "#ffb5cf", "rgba(255,235,245,.65)", 1.1
+        );
+        addPoly(
+          [
+            0.04, -1.53, 0.57,
+            0.36, -1.31, 0.54,
+            0.53, -1.39, 0.54,
+            0.34, -1.66, 0.57,
+            0.06, -1.64, 0.58
+          ],
+          "#f68db1", "rgba(255,235,245,.65)", 1.1
+        );
+        addPoly(
+          [
+            -0.03, -1.60, 0.60,
+            0.17, -1.80, 0.58,
+            0.10, -2.10, 0.53,
+            -0.02, -2.19, 0.53,
+            -0.14, -1.82, 0.58
+          ],
+          "#ed78a2", "rgba(255,235,245,.55)", 0.9
+        );
+
+        // --- Передний ярус цветов ---
+        makeRose({ x: 0.00, y: 1.17, z: 0.34, tilt: -0.04, face: 0.02 },
+          ["#6b3e20", "#d4a36a", "#fff0d8"], 1.00, 0.07);
+        makeRose({ x: -0.91, y: 0.81, z: 0.10, tilt: 0.10, face: -0.18 },
+          ["#5a0c28", "#d42e68", "#ffb0cc"], 0.86, 0.23);
+        makeRose({ x: 0.91, y: 0.79, z: 0.06, tilt: -0.09, face: 0.19 },
+          ["#28040e", "#78122e", "#c04868"], 0.84, 0.41);
+
+        makeLily({ x: -0.56, y: 1.87, z: -0.27, tilt: -0.14, face: -0.08 }, 0.90, 0.08);
+        makeLily({ x: 0.62, y: 1.89, z: -0.24, tilt: 0.11, face: 0.09 }, 0.92, 0.29);
+        makeLily({ x: 0.02, y: 1.58, z: 0.78, tilt: 0.03, face: 0.02 }, 0.73, 0.17);
+
+        // --- Задний ярус ---
+        makeRose({ x: -0.05, y: 1.05, z: -0.55, tilt: 0.06, face: Math.PI + 0.10 },
+          ["#28040e", "#78122e", "#c04868"], 0.92, 0.61);
+        makeRose({ x: 0.55, y: 0.95, z: -0.42, tilt: -0.08, face: Math.PI - 0.35 },
+          ["#6b3e20", "#d4a36a", "#fff0d8"], 0.86, 0.73);
+        makeRose({ x: -0.62, y: 0.95, z: -0.42, tilt: 0.09, face: Math.PI + 0.35 },
+          ["#5a0c28", "#d42e68", "#ffb0cc"], 0.86, 0.87);
+
+        makeLily({ x: 0.00, y: 1.72, z: -0.72, tilt: 0.10, face: Math.PI }, 0.88, 0.55);
+        makeLily({ x: -0.98, y: 1.40, z: -0.10, tilt: -0.12, face: -Math.PI / 2 - 0.2 }, 0.82, 0.67);
+        makeLily({ x: 0.98, y: 1.42, z: -0.10, tilt: 0.12, face: Math.PI / 2 + 0.2 }, 0.84, 0.79);
+
+        // --- Дополнительные розы по бокам ---
+        makeRose({ x: -0.70, y: 1.35, z: 0.45, tilt: 0.10, face: 0.25 },
+          ["#5a0c28", "#d42e68", "#ffb0cc"], 0.72, 0.51);
+        makeRose({ x: 0.70, y: 1.35, z: 0.45, tilt: -0.10, face: -0.25 },
+          ["#28040e", "#78122e", "#c04868"], 0.72, 0.63);
+      }
+
+      // Строим ОДИН раз.
+      buildBouquet();
+
+      // ============================================================
+      //  ОТРИСОВКА ПРИМИТИВОВ
+      // ============================================================
+      function drawPrimitives() {
+        const sorted = [];
+        for (let i = 0; i < primitives.length; i++) {
+          const p = primitives[i];
+          if (p.type === "glow") {
+            const pr = project(p.pos[0], p.pos[1], p.pos[2]);
+            sorted.push({ p, proj: [pr], z: pr.z });
+          } else {
+            const proj = [];
+            let sumZ = 0;
+            const n = p.pts.length / 3;
+            for (let j = 0; j < p.pts.length; j += 3) {
+              const pr = project(p.pts[j], p.pts[j + 1], p.pts[j + 2]);
+              proj.push(pr);
+              sumZ += pr.z;
+            }
+            sorted.push({ p, proj, z: sumZ / n });
+          }
+        }
+        sorted.sort((a, b) => a.z - b.z);
+        for (let i = 0; i < sorted.length; i++) {
+          drawOne(sorted[i].p, sorted[i].proj);
+        }
+      }
+
+      function drawOne(p, proj) {
+        if (p.type === "poly" || p.type === "gradPoly") {
+          ctx.beginPath();
+          ctx.moveTo(proj[0].x, proj[0].y);
+          for (let i = 1; i < proj.length; i++) ctx.lineTo(proj[i].x, proj[i].y);
+          ctx.closePath();
+
+          if (p.type === "poly") {
+            ctx.fillStyle = p.fill;
+          } else {
+            const aP = project(p.axisA[0], p.axisA[1], p.axisA[2]);
+            const bP = project(p.axisB[0], p.axisB[1], p.axisB[2]);
+            const g = ctx.createLinearGradient(aP.x, aP.y, bP.x, bP.y);
+            g.addColorStop(0, p.colors[0]);
+            g.addColorStop(0.5, p.colors[1]);
+            g.addColorStop(1, p.colors[2]);
+            ctx.fillStyle = g;
+          }
+          ctx.fill();
+          if (p.stroke) {
+            ctx.strokeStyle = p.stroke;
+            ctx.lineWidth = p.strokeWidth;
+            ctx.lineJoin = "round";
+            ctx.stroke();
+          }
+        } else if (p.type === "line") {
+          ctx.beginPath();
+          ctx.moveTo(proj[0].x, proj[0].y);
+          for (let i = 1; i < proj.length; i++) ctx.lineTo(proj[i].x, proj[i].y);
+          ctx.strokeStyle = p.color;
+          ctx.lineWidth = p.width;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          if (p.glow > 0) {
+            ctx.shadowColor = p.color;
+            ctx.shadowBlur = p.glow;
+          }
+          ctx.stroke();
+          if (p.glow > 0) ctx.shadowBlur = 0;
+        } else if (p.type === "glow") {
+          const pr = proj[0];
+          const r = Math.max(3, p.radius * (Math.min(width, height) / 700));
+          const g = ctx.createRadialGradient(pr.x, pr.y, 0, pr.x, pr.y, r);
+          for (let i = 0; i < p.stops.length; i++) {
+            g.addColorStop(p.stops[i][0], p.stops[i][1]);
+          }
+          ctx.save();
+          ctx.globalCompositeOperation = "screen";
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(pr.x, pr.y, r, 0, TAU);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      // ============================================================
+      //  ФОН
+      // ============================================================
+      function drawBackground(time) {
+        const bg = ctx.createRadialGradient(
+          width * 0.5, height * 0.47, 0,
+          width * 0.5, height * 0.47, Math.max(width, height) * 0.68
+        );
+        bg.addColorStop(0, "#1a0c17");
+        bg.addColorStop(0.48, "#09060c");
+        bg.addColorStop(1, "#020205");
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, width, height);
+
+        const glow = ctx.createRadialGradient(
+          width * 0.5, height * 0.50, 0,
+          width * 0.5, height * 0.50, Math.min(width, height) * 0.52
+        );
+        glow.addColorStop(0, "rgba(140,32,78,.24)");
+        glow.addColorStop(0.5, "rgba(70,16,44,.10)");
+        glow.addColorStop(1, "rgba(20,4,14,0)");
+        ctx.fillStyle = glow;
+        ctx.fillRect(0, 0, width, height);
+
+        for (const star of stars) {
+          const pulse = 0.65 + Math.sin(time * 0.0012 + star.phase) * 0.35;
+          ctx.globalAlpha = star.alpha * pulse;
+          ctx.fillStyle = "#ffd5e5";
+          ctx.beginPath();
+          ctx.arc(star.x * width, star.y * height, star.r, 0, TAU);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      // ============================================================
+      //  АНИМАЦИЯ
+      // ============================================================
+      function render(time) {
+        requestAnimationFrame(render);
+        if (time - lastFrame < 30) return;
+        lastFrame = time;
+
+        const dt = Math.min(50, time - (elapsed || time));
+        elapsed = time;
+        if (!dragging) autoRotation += dt * 0.00022;
+
+        drawBackground(time);
+        updateFrameCache();
+        drawPrimitives();
+      }
+
+      // ============================================================
+      //  УПРАВЛЕНИЕ
+      // ============================================================
+      canvas.addEventListener("pointerdown", event => {
+        dragging = true;
+        pointerX = event.clientX;
+        pointerY = event.clientY;
+        canvas.setPointerCapture(event.pointerId);
+      });
+
+      canvas.addEventListener("pointermove", event => {
+        if (!dragging) return;
+        const dx = event.clientX - pointerX;
+        const dy = event.clientY - pointerY;
+        pointerX = event.clientX;
+        pointerY = event.clientY;
+        cameraYaw += dx * 0.008;
+        cameraPitch = clamp(cameraPitch + dy * 0.005, -0.75, 0.65);
+      });
+
+      function stopDragging() { dragging = false; }
+      canvas.addEventListener("pointerup", stopDragging);
+      canvas.addEventListener("pointercancel", stopDragging);
+      canvas.addEventListener("lostpointercapture", stopDragging);
+
+      canvas.addEventListener("wheel", event => {
+        event.preventDefault();
+        zoom = clamp(zoom * Math.exp(-event.deltaY * 0.001), 0.68, 1.65);
+      }, { passive: false });
+
+      requestAnimationFrame(render);
+    })();
+  </script>
+</body>
+</html>
